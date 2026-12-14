@@ -187,7 +187,8 @@ void Synth::Impl::buildRegion(const std::vector<Opcode>& regionOpcodes)
         lastRegion->velocityRange.setStart(
             std::max(lastRegion->velocityRange.getStart(), lastRegion->crossfadeVelInRange.getStart()));
     }
-    if (lastRegion->crossfadeVelOutRange != Default::crossfadeVelOutRange) {
+    if (lastRegion->crossfadeVelOutRange != Default::crossfadeVelOutRange
+        && lastRegion->crossfadeVelOutRange.length() > normalize7Bits(1)) {
         lastRegion->velocityRange.setEnd(
             std::min(lastRegion->velocityRange.getEnd(), lastRegion->crossfadeVelOutRange.getEnd()));
     }
@@ -658,11 +659,15 @@ bool Synth::loadSfzFile(const fs::path& file)
     std::error_code ec;
     fs::path realFile = fs::canonical(file, ec);
     if (ec) {
+#if defined(_WIN32)
         // On Windows, paths beyond MAX_PATH can only be resolved with the extended-length prefix
         std::error_code prefixedEc;
         realFile = fs::canonical(extendedLengthPath(file), prefixedEc);
         if (prefixedEc)
             realFile = file;
+#else
+        realFile = file;
+#endif
     }
     bool success = true;
     Parser& parser = impl.parser_;
@@ -716,7 +721,7 @@ bool Synth::loadSfzString(const fs::path& path, absl::string_view text)
 void Synth::Impl::setCurrentSwitch(uint8_t noteValue)
 {
     if (transposeKeyswitches_)
-        currentSwitch_ = noteValue + 12 * octaveOffset_ + noteOffset_;
+        currentSwitch_ = offsetAndClampKey(noteValue, 12 * octaveOffset_ + noteOffset_);
     else
         currentSwitch_ = noteValue;
 }
@@ -940,7 +945,7 @@ void Synth::Impl::finalizeSfzLoad()
         const Region& region = layerPtr->getRegion();
         collectUsedCCsFromRegion(usedCCs, region);
         for (const Region::Connection& connection : region.connections) {
-            if (connection.source.id() == ModId::Controller)
+            if (connection.sourceDepthSet && connection.source.id() == ModId::Controller)
                 usedCCs.set(connection.source.parameters().cc);
         }
     }
@@ -1384,17 +1389,19 @@ void Synth::Impl::noteOffDispatch(int delay, int noteNumber, float velocity) noe
     for (Layer* layer : downKeyswitchLists_[noteNumber])
         layer->keySwitched_ = false;
 
-    for (Layer* layer : noteActivationLists_[noteNumber]) {
-        const Region& region = layer->getRegion();
-        if (layer->registerNoteOff(noteNumber, velocity, randValue)) {
-            if (region.trigger == Trigger::release && !region.rtDead && !voiceManager_.playingAttackVoice(&region))
-                continue;
+    if (resources_.getTuning().isKeyMapped(noteNumber)) {
+        for (Layer* layer : noteActivationLists_[noteNumber]) {
+            const Region& region = layer->getRegion();
+            if (layer->registerNoteOff(noteNumber, velocity, randValue)) {
+                if (region.trigger == Trigger::release && !region.rtDead && !voiceManager_.playingAttackVoice(&region))
+                    continue;
 
-            if (region.useTimerRange && !voiceManager_.withinValidTimerRange(&region, midiState.getInternalClock() + delay, sampleRate_))
-                continue;
+                if (region.useTimerRange && !voiceManager_.withinValidTimerRange(&region, midiState.getInternalClock() + delay, sampleRate_))
+                    continue;
 
-            checkOffGroups(&region, delay, noteNumber);
-            startVoice(layer, delay, triggerEvent, ring);
+                checkOffGroups(&region, delay, noteNumber);
+                startVoice(layer, delay, triggerEvent, ring);
+            }
         }
     }
 }
@@ -1428,15 +1435,17 @@ void Synth::Impl::noteOnDispatch(int delay, int noteNumber, float velocity) noex
             layer->updateCCState(cc, midiState.getCCValue(cc));
     }
 
-    for (Layer* layer : noteActivationLists_[noteNumber]) {
-        if (layer->registerNoteOn(noteNumber, velocity, randValue)) {
-            const Region& region = layer->getRegion();
-            if (region.useTimerRange && !voiceManager_.withinValidTimerRange(&region, midiState.getInternalClock() + delay, sampleRate_))
-                continue;
+    if (resources_.getTuning().isKeyMapped(noteNumber)) {
+        for (Layer* layer : noteActivationLists_[noteNumber]) {
+            if (layer->registerNoteOn(noteNumber, velocity, randValue)) {
+                const Region& region = layer->getRegion();
+                if (region.useTimerRange && !voiceManager_.withinValidTimerRange(&region, midiState.getInternalClock() + delay, sampleRate_))
+                    continue;
 
-            checkOffGroups(&region, delay, noteNumber);
-            TriggerEvent triggerEvent { TriggerEventType::NoteOn, noteNumber, velocity };
-            startVoice(layer, delay, triggerEvent, ring);
+                checkOffGroups(&region, delay, noteNumber);
+                TriggerEvent triggerEvent { TriggerEventType::NoteOn, noteNumber, velocity };
+                startVoice(layer, delay, triggerEvent, ring);
+            }
         }
     }
 
@@ -1449,8 +1458,10 @@ void Synth::Impl::noteOnDispatch(int delay, int noteNumber, float velocity) noex
 void Synth::Impl::startDelayedSustainReleases(Layer* layer, int delay, SisterVoiceRingBuilder& ring) noexcept
 {
     const Region& region = layer->getRegion();
+    const MidiState& midiState = resources_.getMidiState();
 
-    if (!region.rtDead && !voiceManager_.playingAttackVoice(&region)) {
+    if ((!region.rtDead && !voiceManager_.playingAttackVoice(&region))
+        || (region.useTimerRange && !voiceManager_.withinValidTimerRange(&region, midiState.getInternalClock() + delay, sampleRate_))) {
         layer->delayedSustainReleases_.clear();
         return;
     }
@@ -1466,8 +1477,10 @@ void Synth::Impl::startDelayedSustainReleases(Layer* layer, int delay, SisterVoi
 void Synth::Impl::startDelayedSostenutoReleases(Layer* layer, int delay, SisterVoiceRingBuilder& ring) noexcept
 {
     const Region& region = layer->getRegion();
+    const MidiState& midiState = resources_.getMidiState();
 
-    if (!region.rtDead && !voiceManager_.playingAttackVoice(&region)) {
+    if ((!region.rtDead && !voiceManager_.playingAttackVoice(&region))
+        || (region.useTimerRange && !voiceManager_.withinValidTimerRange(&region, midiState.getInternalClock() + delay, sampleRate_))) {
         layer->delayedSostenutoReleases_.clear();
         return;
     }

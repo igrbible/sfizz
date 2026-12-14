@@ -595,3 +595,14 @@ TEST_CASE("[Modulations] Extended CCs connections")
         R"("Controller 1 {curve=1, smooth=10, step=0.1}" -> "LFOPhase {0, N=3}")",
     }, 1));
 }
+
+TEST_CASE("[Modulations] Lone smoothcc7 without oncc7 preserves default CC7 amplitude connection")
+{
+    sfz::Synth synth;
+    synth.loadSfzString("/lone_smoothcc7.sfz", R"(
+        <region> sample=*sine amplitude_smoothcc7=100
+    )");
+
+    const std::string graph = synth.getResources().getModMatrix().toDotGraph();
+    REQUIRE(graph == createDefaultGraph({}, 1));
+}

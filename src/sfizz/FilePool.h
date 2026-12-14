@@ -218,7 +218,7 @@ public:
      *
      * @param directory
      */
-    void setRootDirectory(const fs::path& directory) noexcept { rootDirectory = extendedLengthPath(directory); }
+    void setRootDirectory(const fs::path& directory) { rootDirectory = extendedLengthPath(directory); }
     /**
      * @brief Get the number of preloaded sample files
      *
