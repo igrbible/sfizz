@@ -22,6 +22,7 @@ class ModMatrix;
 class BeatClock;
 class Metronome;
 class Logger;
+struct Instrument;
 
 class Resources
 {
@@ -43,10 +44,11 @@ public:
      */
     void clearState();
     /**
-     * @brief Point the modulation matrix and the curves to those of the
-     * current instrument.
+     * @brief Set the instrument whose modulation matrix and curves
+     * getModMatrix() and getCurves() return. Resources keeps a view, not
+     * ownership: clear it with nullptr before the instrument is destroyed.
      */
-    void setInstrumentState(ModMatrix& modMatrix, CurveSet& curves) noexcept;
+    void setInstrument(Instrument* instrument) noexcept;
 
     #define ACCESSOR_RW(Accessor, RetTy) \
         RetTy const& Accessor() const noexcept; \

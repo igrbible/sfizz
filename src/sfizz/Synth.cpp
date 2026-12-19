@@ -90,6 +90,7 @@ Synth::Impl::~Impl()
     resources_.getLogger().unsubscribeAll();
     voiceManager_.reset();
     resources_.getFilePool().emptyFileLoadingQueues();
+    resources_.setInstrument(nullptr);
 }
 
 void Synth::Impl::onParseFullBlock(const std::string& header, const std::vector<Opcode>& members)
@@ -298,7 +299,7 @@ void Synth::Impl::useInstrument(Instrument& instrument)
     ModMatrix& modMatrix = instrument.modMatrix;
     modMatrix.setSampleRate(sampleRate_);
     modMatrix.setSamplesPerBlock(samplesPerBlock_);
-    resources_.setInstrumentState(modMatrix, instrument.curves);
+    resources_.setInstrument(&instrument);
 }
 
 void Synth::Impl::initEffectBuses()
@@ -320,6 +321,7 @@ void Synth::Impl::clear()
     // The voices are reset, so nothing points into the instrument anymore.
     // The default CC values carry over from one load to the next.
     const auto defaultCCValues = instrument_->defaultCCValues;
+    resources_.setInstrument(nullptr);
     instrument_.reset(new Instrument);
     instrument_->defaultCCValues = defaultCCValues;
     useInstrument(*instrument_);
