@@ -90,7 +90,6 @@ Synth::Impl::~Impl()
     resources_.getLogger().unsubscribeAll();
     voiceManager_.reset();
     resources_.getFilePool().emptyFileLoadingQueues();
-    resources_.setInstrument(nullptr);
 }
 
 void Synth::Impl::onParseFullBlock(const std::string& header, const std::vector<Opcode>& members)
@@ -139,7 +138,7 @@ void Synth::Impl::onParseFullBlock(const std::string& header, const std::vector<
         buildRegion(members);
         break;
     case hash("curve"):
-        resources_.getCurves().addCurveFromHeader(members);
+        instrument_->curves.addCurveFromHeader(members);
         break;
     case hash("effect"):
         instrument_->effectHeaders.push_back(members);
@@ -293,13 +292,11 @@ void Synth::Impl::addEffectBusesIfNecessary(uint16_t output)
 
 void Synth::Impl::useInstrument(Instrument& instrument)
 {
-    if (!instrument.controllerSource)
-        instrument.controllerSource.reset(new ControllerSource(resources_, voiceManager_));
-
     ModMatrix& modMatrix = instrument.modMatrix;
     modMatrix.setSampleRate(sampleRate_);
     modMatrix.setSamplesPerBlock(samplesPerBlock_);
-    resources_.setInstrument(&instrument);
+    if (!instrument.controllerSource)
+        instrument.controllerSource.reset(new ControllerSource(resources_, voiceManager_, instrument.curves));
 }
 
 void Synth::Impl::initEffectBuses()
@@ -321,7 +318,6 @@ void Synth::Impl::clear()
     // The voices are reset, so nothing points into the instrument anymore.
     // The default CC values carry over from one load to the next.
     const auto defaultCCValues = instrument_->defaultCCValues;
-    resources_.setInstrument(nullptr);
     instrument_.reset(new Instrument);
     instrument_->defaultCCValues = defaultCCValues;
     useInstrument(*instrument_);
@@ -1210,6 +1206,7 @@ void Synth::setSamplesPerBlock(int samplesPerBlock) noexcept
         voice.setSamplesPerBlock(samplesPerBlock);
 
     impl.resources_.setSamplesPerBlock(samplesPerBlock);
+    impl.instrument_->modMatrix.setSamplesPerBlock(samplesPerBlock);
 
     for (int i = 0; i < impl.instrument_->numOutputs; ++i) {
         for (auto& bus : impl.getEffectBusesForOutput(i)) {
@@ -1234,6 +1231,7 @@ void Synth::setSampleRate(float sampleRate) noexcept
         voice.setSampleRate(sampleRate);
 
     impl.resources_.setSampleRate(sampleRate);
+    impl.instrument_->modMatrix.setSampleRate(sampleRate);
     impl.updateOversampling();
 
     for (int i = 0; i < impl.instrument_->numOutputs; ++i) {
@@ -1290,7 +1288,7 @@ void Synth::renderBlock(AudioSpan<float> buffer) noexcept
         return;
     }
 
-    ModMatrix& mm = impl.resources_.getModMatrix();
+    ModMatrix& mm = impl.instrument_->modMatrix;
     mm.beginCycle(numFrames);
 
     BeatClock& bc = impl.resources_.getBeatClock();
@@ -1463,7 +1461,7 @@ void Synth::Impl::startVoice(Layer* layer, int delay, const TriggerEvent& trigge
         return;
 
     selectedVoice->reset();
-    if (selectedVoice->startVoice(layer, delay, triggerEvent)) {
+    if (selectedVoice->startVoice(*instrument_, layer, delay, triggerEvent)) {
         ring.addVoiceToRing(selectedVoice);
     } else {
         // Clean up immediately, so the main render loop doesn't try to process it (and it's also available again)
@@ -1925,7 +1923,7 @@ int Synth::getNumMasters() const noexcept
 int Synth::getNumCurves() const noexcept
 {
     Impl& impl = *impl_;
-    return static_cast<int>(impl.resources_.getCurves().getNumCurves());
+    return static_cast<int>(impl.instrument_->curves.getNumCurves());
 }
 
 std::string Synth::exportMidnam(absl::string_view model) const
@@ -2312,7 +2310,7 @@ void Synth::Impl::applySettingsPerVoice()
 
 void Synth::Impl::setupModMatrix()
 {
-    ModMatrix& mm = resources_.getModMatrix();
+    ModMatrix& mm = instrument_->modMatrix;
 
     for (const LayerPtr& layerPtr : instrument_->layers) {
         const Region& region = layerPtr->getRegion();
@@ -2627,7 +2625,7 @@ BitArray<config::numCCs> Synth::Impl::collectAllUsedCCs()
         instrument_->sustainOrSostenuto.set(layerPtr->region_.sustainCC);
         instrument_->sustainOrSostenuto.set(layerPtr->region_.sostenutoCC);
     }
-    collectUsedCCsFromModulations(used, resources_.getModMatrix());
+    collectUsedCCsFromModulations(used, instrument_->modMatrix);
     return used;
 }
 
@@ -2719,6 +2717,18 @@ const Resources& Synth::getResources() const noexcept
 {
     Impl& impl = *impl_;
     return impl.resources_;
+}
+
+Instrument& Synth::getInstrument() noexcept
+{
+    Impl& impl = *impl_;
+    return *impl.instrument_;
+}
+
+const Instrument& Synth::getInstrument() const noexcept
+{
+    Impl& impl = *impl_;
+    return *impl.instrument_;
 }
 
 } // namespace sfz

@@ -10,14 +10,10 @@
 #include "FilePool.h"
 #include "BufferPool.h"
 #include "Wavetables.h"
-#include "Curve.h"
 #include "Tuning.h"
 #include "BeatClock.h"
 #include "Metronome.h"
-#include "utility/Debug.h"
 #include "Logger.h"
-#include "Instrument.h"
-#include "modulations/ModMatrix.h"
 
 namespace sfz {
 
@@ -32,9 +28,6 @@ struct Resources::Impl {
     absl::optional<StretchTuning> stretch;
     BeatClock beatClock;
     Metronome metronome;
-    // Not owned: the synth owns the instrument, and clears this view before
-    // it destroys it
-    Instrument* instrument { nullptr };
 };
 
 Resources::Resources()
@@ -54,8 +47,6 @@ void Resources::setSampleRate(float samplerate)
 {
     Impl& impl = *impl_;
     impl.midiState.setSampleRate(samplerate);
-    if (impl.instrument)
-        impl.instrument->modMatrix.setSampleRate(samplerate);
 
     impl.beatClock.setSampleRate(samplerate);
     impl.metronome.init(samplerate);
@@ -66,8 +57,6 @@ void Resources::setSamplesPerBlock(int samplesPerBlock)
     Impl& impl = *impl_;
     impl.bufferPool.setBufferSize(samplesPerBlock * impl.synthConfig.oversampling);
     impl.midiState.setSamplesPerBlock(samplesPerBlock);
-    if (impl.instrument)
-        impl.instrument->modMatrix.setSamplesPerBlock(samplesPerBlock);
 
     impl.beatClock.setSamplesPerBlock(samplesPerBlock);
 }
@@ -104,12 +93,6 @@ const MidiState& Resources::getMidiState() const noexcept
 }
 
 
-const CurveSet& Resources::getCurves() const noexcept
-{
-    ASSERT(impl_->instrument);
-    return impl_->instrument->curves;
-}
-
 const FilePool& Resources::getFilePool() const noexcept
 {
     return impl_->filePool;
@@ -128,17 +111,6 @@ const Tuning& Resources::getTuning() const noexcept
 const absl::optional<StretchTuning>& Resources::getStretch() const noexcept
 {
     return impl_->stretch;
-}
-
-const ModMatrix& Resources::getModMatrix() const noexcept
-{
-    ASSERT(impl_->instrument);
-    return impl_->instrument->modMatrix;
-}
-
-void Resources::setInstrument(Instrument* instrument) noexcept
-{
-    impl_->instrument = instrument;
 }
 
 const BeatClock& Resources::getBeatClock() const noexcept
