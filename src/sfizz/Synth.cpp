@@ -34,6 +34,7 @@
 #include "Interpolators.h"
 #include "parser/Parser.h"
 #include <absl/algorithm/container.h>
+#include <absl/container/flat_hash_set.h>
 #include <absl/memory/memory.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_replace.h>
@@ -89,7 +90,8 @@ Synth::Impl::~Impl()
 {
     resources_.getLogger().unsubscribeAll();
     voiceManager_.reset();
-    resources_.getFilePool().emptyFileLoadingQueues();
+    if (resources_.getSynthConfig().freeWheeling)
+        resources_.getFilePool().endFreeWheeling();
 }
 
 void Synth::Impl::onParseFullBlock(const std::string& header, const std::vector<Opcode>& members)
@@ -335,7 +337,9 @@ void Synth::Impl::clear()
     image_ = "";
     midiState.resetNoteStates();
     midiState.flushEvents();
-    filePool.setRamLoading(config::loadInRam);
+    ramBased_ = config::loadInRam;
+    numPreloadedSamples_ = 0;
+    embeddedSamples_.clear();
     clearCCLabels();
     currentUsedCCs_.clear();
     sustainOrSostenuto_.clear();
@@ -497,10 +501,8 @@ void Synth::Impl::handleControlOpcodes(const std::vector<Opcode>& members)
             octaveOffset_ = member.read(Default::octaveOffset);
             break;
         case hash("hint_ram_based"):
-        {
-            FilePool& filePool = resources_.getFilePool();
-            filePool.setRamLoading(readBool(member, Default::ramBased));
-        } break;
+            ramBased_ = readBool(member, Default::ramBased);
+            break;
         case hash("hint_stealing"):
             switch(hash(member.value)) {
             case hash("first"):
@@ -682,9 +684,9 @@ void Synth::Impl::handleSampleOpcodes(const std::vector<Opcode>& rawMembers)
         return;
 
     auto data = decodeBase64(sampleData);
-    FilePool& filePool = resources_.getFilePool();
     FileId id { std::string(name) };
-    filePool.loadFromRam(id, data);
+    if (FileDataPtr fileData = FileLoader::loadFromMemory(id, data, &resources_.getLogger()))
+        embeddedSamples_.insert_or_assign(id, std::move(fileData));
 }
 
 void Synth::Impl::resetDefaultCCValues() noexcept
@@ -699,35 +701,37 @@ void Synth::Impl::resetDefaultCCValues() noexcept
     setCCLabel(11, "Expression");
 }
 
-void Synth::Impl::prepareSfzLoad(const fs::path& path)
+std::vector<Synth::Impl::LayerPtr> Synth::Impl::prepareSfzLoad(const fs::path& path)
 {
     auto newPath_ = path.string();
     reloading = (lastPath_ == newPath_);
 
+    std::vector<LayerPtr> previousLayers;
+    if (reloading) {
+        resources_.getFilePool().waitForBackgroundLoading();
+        voiceManager_.reset();
+        previousLayers = std::move(layers_);
+    }
+
     clear();
 
-    if (reloading)
+    if (reloading) {
         resources_.getLogger().log(LogMessage::Info, "Reloading the current file");
-
-    if (!reloading) {
-
-        // Clear the background queues and clear the filePool
-        auto& filePool = resources_.getFilePool();
-        filePool.waitForBackgroundLoading();
-        filePool.clear();
-
+    } else {
         // Set the default hdcc to their default
         resetDefaultCCValues();
 
         // Store the new path
         lastPath_ = std::move(newPath_);
     }
+
+    return previousLayers;
 }
 
 bool Synth::loadSfzFile(const fs::path& file)
 {
     Impl& impl = *impl_;
-    impl.prepareSfzLoad(file);
+    auto previousLayers = impl.prepareSfzLoad(file);
 
     std::error_code ec;
     fs::path realFile = fs::canonical(file, ec);
@@ -754,9 +758,9 @@ bool Synth::loadSfzFile(const fs::path& file)
 
     if (!success) {
         impl.resources_.getLogger().log(LogMessage::Error, "Loading failed");
-        auto& filePool = impl.resources_.getFilePool();
         parser.clear();
-        filePool.clear();
+        impl.layers_.clear();
+        impl.embeddedSamples_.clear();
         return false;
     }
 
@@ -768,7 +772,7 @@ bool Synth::loadSfzFile(const fs::path& file)
 bool Synth::loadSfzString(const fs::path& path, absl::string_view text)
 {
     Impl& impl = *impl_;
-    impl.prepareSfzLoad(path);
+    auto previousLayers = impl.prepareSfzLoad(path);
 
     bool success = true;
     Parser& parser = impl.parser_;
@@ -781,10 +785,10 @@ bool Synth::loadSfzString(const fs::path& path, absl::string_view text)
     success = success && !impl.layers_.empty();
 
     if (!success) {
-        auto& filePool = impl.resources_.getFilePool();
         impl.resources_.getLogger().log(LogMessage::Error, "Loading failed");
         parser.clear();
-        filePool.clear();
+        impl.layers_.clear();
+        impl.embeddedSamples_.clear();
         return false;
     }
 
@@ -817,7 +821,14 @@ void Synth::Impl::finalizeSfzLoad()
     WavetablePool& wavePool = resources_.getWavePool();
 
     const fs::path& rootDirectory = parser_.originalDirectory();
-    filePool.setRootDirectory(rootDirectory);
+    FileLoader loader {
+        filePool,
+        rootDirectory,
+        preloadSize_,
+        ramBased_,
+        std::move(embeddedSamples_),
+        &resources_.getLogger()
+    };
 
     // a string representation used for OSC purposes
     rootPath_ = u8EncodedString(rootDirectory);
@@ -825,12 +836,17 @@ void Synth::Impl::finalizeSfzLoad()
     size_t currentRegionIndex = 0;
     size_t currentRegionCount = layers_.size();
 
-    absl::flat_hash_map<sfz::FileId, int64_t> filesToLoad;
+    struct PendingSample {
+        uint32_t maxOffset { 0 };
+        FileDataPtr wholeFile;
+        std::vector<Region*> regions;
+    };
+    absl::flat_hash_map<sfz::FileId, PendingSample> filesToLoad;
 
     auto removeCurrentRegion = [this, &currentRegionIndex, &currentRegionCount]() {
         Layer* layer = layers_[currentRegionIndex].get();
         const Region& region = layer->getRegion();
-        resources_.getLogger().log(LogMessage::Debug, "Removing the region with sample %s", region.sampleId->filename().c_str());
+        resources_.getLogger().log(LogMessage::Debug, "Removing the region with sample %s", region.sampleId.filename().c_str());
 
         // buildRegion() registered the layer in these, do not leave it dangling
         auto forget = [layer](LayerViewVector& list) {
@@ -867,14 +883,15 @@ void Synth::Impl::finalizeSfzLoad()
         Region& region = layer.getRegion();
 
         absl::optional<FileInformation> fileInformation;
+        FileDataPtr shortFile;
 
         if (!region.isGenerator()) {
-            if (!filePool.checkSampleId(*region.sampleId)) {
+            if (!loader.checkSampleId(region.sampleId)) {
                 removeCurrentRegion();
                 continue;
             }
 
-            fileInformation = filePool.getFileInformation(*region.sampleId);
+            fileInformation = loader.getFileInformation(region.sampleId);
             if (!fileInformation) {
                 removeCurrentRegion();
                 continue;
@@ -883,17 +900,20 @@ void Synth::Impl::finalizeSfzLoad()
             region.hasWavetableSample = fileInformation->wavetable.has_value();
 
             if (fileInformation->end < config::wavetableMaxFrames) {
-                auto sample = filePool.loadFile(*region.sampleId);
-                bool allZeros = true;
-                int numChannels = sample->information.numChannels;
-                for (int i = 0; i < numChannels; ++i) {
-                    allZeros &= allWithin(sample->preloadedData.getConstSpan(i),
-                        -config::virtuallyZero, config::virtuallyZero);
-                }
+                shortFile = loader.loadFile(region.sampleId);
+                if (shortFile) {
+                    bool allZeros = true;
+                    int numChannels = shortFile->information.numChannels;
+                    for (int i = 0; i < numChannels; ++i) {
+                        allZeros &= allWithin(shortFile->preloadedData.getConstSpan(i),
+                            -config::virtuallyZero, config::virtuallyZero);
+                    }
 
-                if (allZeros) {
-                    region.sampleId.reset(new FileId("*silence"));
-                    region.hasWavetableSample = false;
+                    if (allZeros) {
+                        region.sampleId = FileId("*silence");
+                        region.hasWavetableSample = false;
+                        shortFile.reset();
+                    }
                 }
             }
         }
@@ -938,11 +958,15 @@ void Synth::Impl::finalizeSfzLoad()
                 return Default::offsetMod.bounds.clamp(sumOffsetCC);
             }();
 
-            auto& toLoad = filesToLoad[*region.sampleId];
-            toLoad = max(toLoad, maxOffset);
+            auto& entry = filesToLoad[region.sampleId];
+            entry.maxOffset = max(entry.maxOffset, static_cast<uint32_t>(maxOffset));
+            if (shortFile)
+                entry.wholeFile = std::move(shortFile);
+
+            entry.regions.push_back(&region);
         }
         else if (!region.isGenerator()) {
-            if (!wavePool.createFileWave(filePool, std::string(region.sampleId->filename()))) {
+            if (!wavePool.createFileWave(loader, region.sampleId.filename())) {
                 removeCurrentRegion();
                 continue;
             }
@@ -1023,19 +1047,21 @@ void Synth::Impl::finalizeSfzLoad()
         ++currentRegionIndex;
     }
 
-    // Reset the preload call count to check for unused preloaded samples
-    // when reloading
-    if (reloading)
-        filePool.resetPreloadCallCounts();
+    absl::flat_hash_set<const FileData*> uniqueSamples;
+    for (auto& kv : filesToLoad) {
+        const FileId& id = kv.first;
+        PendingSample& pending = kv.second;
+        FileDataPtr data = pending.wholeFile
+            ? std::move(pending.wholeFile)
+            : loader.preloadFile(id, pending.maxOffset);
 
-    for (const auto& toLoad: filesToLoad)
-        filePool.preloadFile(toLoad.first, toLoad.second);
+        if (data)
+            uniqueSamples.insert(data.get());
 
-    filePool.forgetReadFileInformation();
-
-    // Remove preloaded data with no linked regions
-    if (reloading)
-        filePool.removeUnusedPreloadedData();
+        for (Region* r : pending.regions)
+            r->sampleData = data;
+    }
+    numPreloadedSamples_ = uniqueSamples.size();
 
     // Remove bad regions with unknown files
     if (currentRegionCount < layers_.size()) {
@@ -1283,17 +1309,8 @@ void Synth::renderBlock(AudioSpan<float> buffer) noexcept
 
     if (synthConfig.freeWheeling) {
         // The files stay loaded until the synth runs live again, then the
-        // garbage collection frees the idle ones.
+        // background garbage thread frees the idle ones.
         filePool.waitForBackgroundLoading();
-    } else {
-        const auto now = highResNow();
-        const auto timeSinceLastCollection =
-            std::chrono::duration_cast<std::chrono::seconds>(now - impl.lastGarbageCollection_);
-
-        if (timeSinceLastCollection.count() > config::fileClearingPeriod) {
-            impl.lastGarbageCollection_ = now;
-            filePool.triggerGarbageCollection();
-        }
     }
 
     auto tempSpan = bufferPool.getStereoBuffer(numFrames);
@@ -2156,7 +2173,7 @@ const std::vector<std::string>& Synth::getUnknownOpcodes() const noexcept
 size_t Synth::getNumPreloadedSamples() const noexcept
 {
     Impl& impl = *impl_;
-    return impl.resources_.getFilePool().getNumPreloadedSamples();
+    return impl.numPreloadedSamples_;
 }
 
 int Synth::getSampleQuality(ProcessMode mode)
@@ -2411,19 +2428,13 @@ void Synth::Impl::setupModMatrix()
 void Synth::setPreloadSize(uint32_t preloadSize) noexcept
 {
     Impl& impl = *impl_;
-    FilePool& filePool = impl.resources_.getFilePool();
-
-    // fast path
-    if (preloadSize == filePool.getPreloadSize())
-        return;
-
-    filePool.setPreloadSize(preloadSize);
+    impl.preloadSize_ = preloadSize;
 }
 
 uint32_t Synth::getPreloadSize() const noexcept
 {
     Impl& impl = *impl_;
-    return impl.resources_.getFilePool().getPreloadSize();
+    return impl.preloadSize_;
 }
 
 void Synth::enableFreeWheeling() noexcept
@@ -2432,6 +2443,7 @@ void Synth::enableFreeWheeling() noexcept
     SynthConfig& synthConfig = impl.resources_.getSynthConfig();
     if (!synthConfig.freeWheeling) {
         synthConfig.freeWheeling = true;
+        impl.resources_.getFilePool().beginFreeWheeling();
         impl.resources_.getLogger().log(LogMessage::Debug, "Enabling freewheeling");
     }
 }
@@ -2441,6 +2453,7 @@ void Synth::disableFreeWheeling() noexcept
     SynthConfig& synthConfig = impl.resources_.getSynthConfig();
     if (synthConfig.freeWheeling) {
         synthConfig.freeWheeling = false;
+        impl.resources_.getFilePool().endFreeWheeling();
         impl.resources_.getLogger().log(LogMessage::Debug, "Disabling freewheeling");
     }
 }
