@@ -129,8 +129,18 @@ if(NOT SFIZZ_ASAN AND NOT SFIZZ_TSAN)
         sfizz_compile_options
         ${CMAKE_DL_LIBS}
     )
-    sfizz_enable_lto_if_needed(sfizz_rt_tests)
     sfizz_enable_fast_math(sfizz_rt_tests)
+    if(UNIX AND NOT APPLE)
+        set_target_properties(sfizz_rt_tests PROPERTIES ENABLE_EXPORTS ON)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(sfizz_rt_tests PRIVATE
+            -fno-builtin-malloc
+            -fno-builtin-calloc
+            -fno-builtin-realloc
+            -fno-builtin-free
+        )
+    endif()
     add_dependencies(sfizz_tests sfizz_rt_tests)
     catch_discover_tests(sfizz_rt_tests)
 endif()

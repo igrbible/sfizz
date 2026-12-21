@@ -74,9 +74,18 @@ private:
 
 } // namespace
 
-#if defined(__GLIBC__)
+#if defined(__GNUC__) || defined(__clang__)
+#define RT_EXPORT __attribute__((visibility("default"), used))
+#define RT_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define RT_EXPORT
+#define RT_NOINLINE __declspec(noinline)
+#else
+#define RT_EXPORT
+#define RT_NOINLINE
+#endif
 
-#define RT_EXPORT __attribute__((visibility("default")))
+#if defined(__GLIBC__)
 
 extern "C" {
 void* __libc_malloc(size_t);
@@ -87,6 +96,16 @@ void* __libc_memalign(size_t, size_t);
 }
 
 namespace {
+
+inline void* rawAlloc(std::size_t size) noexcept
+{
+    return __libc_malloc(size);
+}
+
+inline void rawFree(void* ptr) noexcept
+{
+    __libc_free(ptr);
+}
 
 using MutexLockFn = int (*)(pthread_mutex_t*);
 using CondWaitFn = int (*)(pthread_cond_t*, pthread_mutex_t*);
@@ -295,82 +314,151 @@ extern "C" RT_EXPORT int open64(const char* pathname, int flags, ...)
 
 #else
 
-void* operator new(std::size_t size)
+namespace {
+
+inline void* rawAlloc(std::size_t size) noexcept
+{
+    return std::malloc(size);
+}
+
+inline void rawFree(void* ptr) noexcept
+{
+    std::free(ptr);
+}
+
+} // namespace
+
+#endif
+
+RT_EXPORT void* operator new(std::size_t size)
 {
     if (gRtDepth > 0 && !gInHook)
         recordViolation("operator new");
 
-    if (void* ptr = std::malloc(size))
+    if (void* ptr = rawAlloc(size == 0 ? 1 : size))
         return ptr;
 
     throw std::bad_alloc();
 }
 
-void* operator new[](std::size_t size)
+RT_EXPORT void* operator new[](std::size_t size)
 {
     if (gRtDepth > 0 && !gInHook)
         recordViolation("operator new[]");
 
-    if (void* ptr = std::malloc(size))
+    if (void* ptr = rawAlloc(size == 0 ? 1 : size))
         return ptr;
 
     throw std::bad_alloc();
 }
 
-void operator delete(void* ptr) noexcept
+RT_EXPORT void* operator new(std::size_t size, const std::nothrow_t&) noexcept
+{
+    if (gRtDepth > 0 && !gInHook)
+        recordViolation("operator new");
+
+    return rawAlloc(size == 0 ? 1 : size);
+}
+
+RT_EXPORT void* operator new[](std::size_t size, const std::nothrow_t&) noexcept
+{
+    if (gRtDepth > 0 && !gInHook)
+        recordViolation("operator new[]");
+
+    return rawAlloc(size == 0 ? 1 : size);
+}
+
+RT_EXPORT void operator delete(void* ptr) noexcept
 {
     if (ptr != nullptr && gRtDepth > 0 && !gInHook)
         recordViolation("operator delete");
 
-    std::free(ptr);
+    rawFree(ptr);
 }
 
-void operator delete[](void* ptr) noexcept
+RT_EXPORT void operator delete[](void* ptr) noexcept
 {
     if (ptr != nullptr && gRtDepth > 0 && !gInHook)
         recordViolation("operator delete[]");
 
-    std::free(ptr);
+    rawFree(ptr);
 }
 
-void operator delete(void* ptr, std::size_t) noexcept
+RT_EXPORT void operator delete(void* ptr, std::size_t) noexcept
 {
     if (ptr != nullptr && gRtDepth > 0 && !gInHook)
         recordViolation("operator delete");
 
-    std::free(ptr);
+    rawFree(ptr);
 }
 
-void operator delete[](void* ptr, std::size_t) noexcept
+RT_EXPORT void operator delete[](void* ptr, std::size_t) noexcept
 {
     if (ptr != nullptr && gRtDepth > 0 && !gInHook)
         recordViolation("operator delete[]");
 
-    std::free(ptr);
+    rawFree(ptr);
 }
 
+RT_EXPORT void operator delete(void* ptr, const std::nothrow_t&) noexcept
+{
+    if (ptr != nullptr && gRtDepth > 0 && !gInHook)
+        recordViolation("operator delete");
+
+    rawFree(ptr);
+}
+
+RT_EXPORT void operator delete[](void* ptr, const std::nothrow_t&) noexcept
+{
+    if (ptr != nullptr && gRtDepth > 0 && !gInHook)
+        recordViolation("operator delete[]");
+
+    rawFree(ptr);
+}
+
+namespace {
+
+volatile std::size_t gTestAllocCount = 64;
+void* volatile gTestPtrSink = nullptr;
+
+RT_NOINLINE void triggerVectorAllocAndFree()
+{
+    std::vector<int> v;
+    const std::size_t count = gTestAllocCount;
+    v.reserve(count);
+    for (std::size_t i = 0; i < count; ++i)
+        v.push_back(static_cast<int>(i));
+
+    gTestPtrSink = v.data();
+}
+
+RT_NOINLINE void triggerNewAndDelete()
+{
+    const std::size_t count = gTestAllocCount;
+    int* p = new int[count];
+    p[0] = 7;
+    gTestPtrSink = p;
+    delete[] p;
+}
+
+#if defined(__GLIBC__)
+RT_NOINLINE void triggerMallocAndFree()
+{
+    const std::size_t bytes = gTestAllocCount * sizeof(int);
+    void* p = std::malloc(bytes);
+    gTestPtrSink = p;
+    std::free(p);
+}
 #endif
+
+} // namespace
 
 TEST_CASE("[RTSafety] Guard detects allocations, mutex locks, and file I/O")
 {
-    int mallocViolations = 0;
-    {
-        ScopedRTGuard guard;
-        void* volatile p = std::malloc(16);
-        std::free(p);
-        mallocViolations = ScopedRTGuard::violations();
-    }
-    REQUIRE(mallocViolations >= 2);
-
     int vecViolations = 0;
     {
         ScopedRTGuard guard;
-        {
-            std::vector<int> v;
-            v.push_back(42);
-            volatile int* volatile sink = v.data();
-            (void)sink;
-        }
+        triggerVectorAllocAndFree();
         vecViolations = ScopedRTGuard::violations();
     }
     REQUIRE(vecViolations >= 2);
@@ -378,13 +466,20 @@ TEST_CASE("[RTSafety] Guard detects allocations, mutex locks, and file I/O")
     int newViolations = 0;
     {
         ScopedRTGuard guard;
-        int* volatile p = new int(7);
-        delete p;
+        triggerNewAndDelete();
         newViolations = ScopedRTGuard::violations();
     }
     REQUIRE(newViolations >= 2);
 
 #if defined(__GLIBC__)
+    int mallocViolations = 0;
+    {
+        ScopedRTGuard guard;
+        triggerMallocAndFree();
+        mallocViolations = ScopedRTGuard::violations();
+    }
+    REQUIRE(mallocViolations >= 2);
+
     int mutexViolations = 0;
     std::mutex mutex;
     {
