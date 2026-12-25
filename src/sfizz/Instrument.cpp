@@ -142,7 +142,7 @@ void Instrument::noteOffDispatch(int delay, int noteNumber, float velocity) noex
     }
 }
 
-void Instrument::noteOnDispatch(int delay, int noteNumber, float velocity) noexcept
+void Instrument::noteOnDispatch(int delay, int noteNumber, float velocity, uint64_t noteOnId) noexcept
 {
     const auto randValue = randNoteDistribution_(Random::randomGenerator);
     SisterVoiceRingBuilder ring;
@@ -167,7 +167,7 @@ void Instrument::noteOnDispatch(int delay, int noteNumber, float velocity) noexc
                     continue;
 
                 checkOffGroups(&region, delay, noteNumber);
-                TriggerEvent triggerEvent { TriggerEventType::NoteOn, noteNumber, velocity };
+                TriggerEvent triggerEvent { TriggerEventType::NoteOn, noteNumber, velocity, noteOnId };
                 startVoice(layer, delay, triggerEvent, ring);
             }
         }
