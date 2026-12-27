@@ -184,6 +184,9 @@ void Synth::applyHostOption(HostOption option, float value) noexcept
     case HostOption::SustainCancelsRelease:
         synthConfig.sustainCancelsRelease = value != 0.0f;
         break;
+    case HostOption::NoteOffReleasesOldest:
+        synthConfig.noteOffReleasesOldest = value != 0.0f;
+        break;
     case HostOption::LegacyLevels:
         synthConfig.legacyLevels = value != 0.0f;
         break;
@@ -304,9 +307,11 @@ void Synth::activateInstrument(bool sameFile) noexcept
 
     instrument.syncEffectCCs(midiState, ccChangedByHost_);
 
-    // A file without the hint goes back to the host's setting
+    // A file without the hints goes back to the host's settings
     synthConfig.sustainCancelsRelease = instrument.sustainCancelsRelease.value_or(
         options_.get(HostOption::SustainCancelsRelease) != 0.0f);
+    synthConfig.noteOffReleasesOldest = instrument.noteOffReleasesOldest.value_or(
+        options_.get(HostOption::NoteOffReleasesOldest) != 0.0f);
 }
 
 void Synth::handBackEndedInstruments() noexcept
@@ -739,15 +744,18 @@ void Synth::hdNoteOff(int delay, int noteNumber, float normalizedVelocity) noexc
 
     const auto replacedVelocity = midiState.getNoteVelocity(noteNumber);
 
-    // A note-off only names the key. If the key was struck again before it, it releases the
-    // oldest note of the key still held: releasing them all would silence the new note.
+    // A note-off only names the key. If the key was struck again before it, it releases all
+    // the notes of the key, or with this option only the oldest one still held: releasing
+    // them all would silence the new note.
     uint64_t oldestHeld = 0;
-    forEachActiveVoice([&](Voice& voice) {
-        const TriggerEvent& event = voice.getTriggerEvent();
-        if (!voice.isFree() && !voice.noteIsOff() && event.type == TriggerEventType::NoteOn
-            && event.number == noteNumber && (oldestHeld == 0 || event.noteOnId < oldestHeld))
-            oldestHeld = event.noteOnId;
-    });
+    if (resources_.getSynthConfig().noteOffReleasesOldest) {
+        forEachActiveVoice([&](Voice& voice) {
+            const TriggerEvent& event = voice.getTriggerEvent();
+            if (!voice.isFree() && !voice.noteIsOff() && event.type == TriggerEventType::NoteOn
+                && event.number == noteNumber && (oldestHeld == 0 || event.noteOnId < oldestHeld))
+                oldestHeld = event.noteOnId;
+        });
+    }
 
     // The voices of the replaced instruments get their note-offs too
     forEachActiveVoice([&](Voice& voice) {

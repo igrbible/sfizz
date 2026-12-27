@@ -25,6 +25,7 @@ namespace sfz {
  */
 enum class HostOption : unsigned {
     SustainCancelsRelease,
+    NoteOffReleasesOldest,
     LegacyLevels,
     MinimumNoteDuration,
     SampleQuality,

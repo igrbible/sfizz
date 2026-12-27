@@ -201,7 +201,20 @@ TEST_CASE("[Synth] shouldReloadFile false when no file loaded", "[synth]") // #1
     REQUIRE_FALSE(sfizz_should_reload_file(synth.get()));
 }
 
-TEST_CASE("[Synth] A note-off releases the oldest held note of its key", "[synth]") // #1456
+TEST_CASE("[Synth] A note-off releases all the notes of its key by default", "[synth]") // #1456
+{
+    api::Synth synth { "<region> sample=*sine ampeg_release=0.01" };
+    synth.noteOn(0, 60, 100);
+    synth.render();
+    synth.noteOn(0, 60, 100);
+    synth.render();
+    REQUIRE( synth.numVoices() == 2 );
+    synth.noteOff(0, 60);
+    synth.settle();
+    REQUIRE( synth.numVoices() == 0 );
+}
+
+TEST_CASE("[Synth] A note-off releases the oldest held note of its key with /note_off_releases_oldest", "[synth]") // #1456
 {
     // The same key struck again before its note-off: the note-off ends the first
     // note only, the second one keeps playing until its own note-off.
@@ -209,6 +222,7 @@ TEST_CASE("[Synth] A note-off releases the oldest held note of its key", "[synth
         <region> sample=*sine ampeg_release=0.01
         <region> sample=*saw ampeg_release=0.01
     )" };
+    synth.setOption("/note_off_releases_oldest", true);
     synth.noteOn(0, 60, 100);
     synth.render();
     synth.noteOn(0, 60, 100);
@@ -220,4 +234,34 @@ TEST_CASE("[Synth] A note-off releases the oldest held note of its key", "[synth
     synth.noteOff(0, 60);
     synth.settle();
     REQUIRE( synth.numVoices() == 0 );
+}
+
+TEST_CASE("[Synth] hint_note_off_releases_oldest only lasts for its file", "[synth]") // #1456
+{
+    api::Synth synth;
+    // The notes left by the first note-off of a key struck twice
+    const auto numHeld = [&synth](const std::string& name, const std::string& control) {
+        synth.loadAs(name, control + " <region> sample=*sine ampeg_release=0.01");
+        synth.noteOn(0, 60, 100);
+        synth.render();
+        synth.noteOn(0, 60, 100);
+        synth.render();
+        synth.noteOff(0, 60);
+        synth.settle();
+        const int held = synth.numVoices();
+        synth.allSoundOff();
+        return held;
+    };
+    CHECK( numHeld("plain.sfz", "") == 0 );
+    CHECK( numHeld("on.sfz", "<control> hint_note_off_releases_oldest=1") == 1 );
+    CHECK( synth.read<OSC>("/note_off_releases_oldest") == OSC::True );
+
+    // A file without the hint goes back to the default
+    CHECK( numHeld("plain.sfz", "") == 0 );
+    CHECK( synth.read<OSC>("/note_off_releases_oldest") == OSC::False );
+
+    // ...or to what the host set
+    synth.setOption("/note_off_releases_oldest", true);
+    CHECK( numHeld("off.sfz", "<control> hint_note_off_releases_oldest=0") == 0 );
+    CHECK( numHeld("plain.sfz", "") == 1 );
 }

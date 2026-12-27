@@ -655,9 +655,16 @@ void sfz::Synth::dispatchHostOption(MessagingHelper& m, const char* path, const 
     const HostOptionSpec& spec = hostOptionSpec(*option);
     const absl::string_view type { sig };
     if (type.empty()) {
-        // The file can replace this one with a hint
-        const float value = *option == HostOption::SustainCancelsRelease ?
-            static_cast<float>(resources_.getSynthConfig().sustainCancelsRelease) : getOption(*option);
+        // The file can replace the first two with a hint
+        const SynthConfig& synthConfig = resources_.getSynthConfig();
+        float value;
+        if (*option == HostOption::SustainCancelsRelease)
+            value = static_cast<float>(synthConfig.sustainCancelsRelease);
+        else if (*option == HostOption::NoteOffReleasesOldest)
+            value = static_cast<float>(synthConfig.noteOffReleasesOldest);
+        else
+            value = getOption(*option);
+
         m.reply(spec.toValue(value));
         return;
     }

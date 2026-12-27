@@ -30,6 +30,7 @@ const HostOptionSpec& hostOptionSpec(HostOption option) noexcept
     // In the order of HostOption
     static const std::array<HostOptionSpec, numHostOptions> specs { {
         makeSpec("/sustain_cancels_release", Default::sustainCancelsRelease),
+        makeSpec("/note_off_releases_oldest", Default::noteOffReleasesOldest),
         makeSpec("/legacy_levels", Default::legacyLevels),
         makeSpec("/minimum_note_duration", Default::minimumNoteDuration),
         makeSpec("/sample_quality", Default::sampleQuality),
